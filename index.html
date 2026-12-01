@@ -3654,36 +3654,142 @@ function ContactBar() {
 }
 
 /* ─── CHATBOT ─────────────────────────────────────── */
+const STUDY_STOP_WORDS = new Set([
+  "about","above","after","again","also","and","any","are","because","been","before","being",
+  "between","can","could","did","does","doing","each","explain","for","from","give","help",
+  "how","into","its","make","many","more","most","much","need","not","of","on","one","only",
+  "please","show","some","than","that","the","their","them","then","there","these","they",
+  "this","those","through","too","under","use","using","was","what","when","where","which",
+  "who","why","with","would","write"
+]);
+
+function studyTerms(text) {
+  return (String(text || "").toLowerCase().match(/[a-z0-9]+/g) || [])
+    .map(term => {
+      if (term.length > 5 && term.endsWith("ies")) return term.slice(0, -3) + "y";
+      if (term.length > 5 && term.endsWith("ing")) {
+        const stem = term.slice(0, -3);
+        return stem.endsWith(stem.slice(-1)) ? stem.slice(0, -1) : stem;
+      }
+      if (term.length > 4 && term.endsWith("ed")) return term.slice(0, -2);
+      if (term.length > 4 && term.endsWith("s") && !term.endsWith("ss")) return term.slice(0, -1);
+      return term;
+    })
+    .filter(term => term.length > 1 && !STUDY_STOP_WORDS.has(term));
+}
+
+const STUDY_KNOWLEDGE = [...SUBJECTS, ...SUBJECTS2].flatMap(subject =>
+  subject.questions.map(question => {
+    const mapTerms = (question.mindMap?.branches || [])
+      .flatMap(branch => [branch.name, ...(branch.children || [])]).join(" ");
+    const tableTerms = question.table
+      ? [...(question.table.headers || []), ...(question.table.rows || []).flat()].join(" ")
+      : "";
+    const answer = String(question.examAnswer || question.example || "").trim();
+    return {
+      subject,
+      question,
+      answer,
+      subjectTerms: new Set(studyTerms(subject.name)),
+      titleTerms: new Set(studyTerms(question.text)),
+      metadataTerms: new Set(studyTerms([
+        ...(question.tags || []),
+        ...(question.keywords || [])
+      ].join(" "))),
+      contentTerms: new Set(studyTerms([
+        answer, question.example, mapTerms, tableTerms, question.flow
+      ].join(" ")))
+    };
+  })
+);
+
+function findStudyAnswers(query, currentSubject, currentQuestion) {
+  const terms = [...new Set(studyTerms(query))];
+  if (!terms.length) return [];
+
+  const matches = STUDY_KNOWLEDGE.map(entry => {
+    let score = 0;
+    let matched = 0;
+    let anchored = 0;
+    let contentMatches = 0;
+    for (const term of terms) {
+      let weight = 0;
+      if (entry.subjectTerms.has(term)) {
+        weight = Math.max(weight, 2.4);
+        anchored += 1;
+      }
+      if (entry.titleTerms.has(term)) {
+        weight = Math.max(weight, 4.5);
+        anchored += 1;
+      }
+      if (entry.metadataTerms.has(term)) {
+        weight = Math.max(weight, 3.6);
+        anchored += 1;
+      }
+      if (entry.contentTerms.has(term)) {
+        weight = Math.max(weight, 1.15);
+        contentMatches += 1;
+      }
+      if (weight) {
+        matched += 1;
+        score += weight;
+      }
+    }
+    const coverage = matched / terms.length;
+    score += coverage * 2.5;
+    if (currentSubject?.id === entry.subject.id) score += 0.6;
+    if (currentQuestion?.id === entry.question.id) score += 0.8;
+    return { entry, score, coverage, anchored, contentMatches };
+  }).filter(match => match.score >= 1.6 && match.coverage >= 0.28
+      && (match.anchored > 0 || (match.contentMatches >= 3 && match.score >= 5.5)))
+    .sort((a, b) => b.score - a.score);
+
+  if (!matches.length) return [];
+  const isComparison = /\b(compare|comparison|difference|differentiate|versus|vs\.?)\b/i.test(query)
+    || (/\band\b/i.test(query) && terms.length >= 4);
+  if (!isComparison || matches.length < 2) return [matches[0]];
+  const second = matches.find(match =>
+    match.entry.question.id !== matches[0].entry.question.id
+    && match.score >= matches[0].score * 0.42
+    && match.coverage >= 0.35
+  );
+  return second ? [matches[0], second] : [matches[0]];
+}
+
+function formatStudyAnswers(matches) {
+  if (!matches.length) {
+    return "I couldn't find a close match in the MBA study-question knowledge base, so I don't want to guess. Try asking with a topic or keyword from the study questions, such as motivation, leadership, marketing, finance, or operations management.";
+  }
+  return matches.map(({ entry }) => {
+    const { subject, question, answer } = entry;
+    const example = question.example && !answer.includes(question.example)
+      ? `\n\nExample: ${question.example}`
+      : "";
+    return `**${subject.name} — ${question.text}**\n\n${answer}${example}`;
+  }).join("\n\n---\n\n");
+}
+
 function ChatBot({ subject, question }) {
   const [open, setOpen] = useState(false);
   const [msgs, setMsgs] = useState([{
     role:"assistant",
-    content:`Hi! I'm your MBA AI Tutor.\n\nAsk me anything about ${subject ? subject.name : "your MBA subjects"}!\n\n• Explain any concept in depth\n• Give Indian business examples\n• Help with exam answers\n• Compare theories`
+    content:"Hi! I'm your MBA Study Tutor.\n\nI find answers in the questions and exam answers already on this site. Ask in your own words and I'll look for the closest match.\n\nNo external AI service or API key is used."
   }]);
   const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
   const bottomRef = useRef(null);
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior:"smooth" }); }, [msgs]);
 
-  const send = async () => {
-    if (!input.trim() || loading) return;
+  const send = () => {
+    if (!input.trim()) return;
     const userMsg = input.trim();
     setInput("");
-    setMsgs(prev => [...prev, { role:"user", content:userMsg }]);
-    setLoading(true);
-    try {
-      const sys = `You are an expert MBA tutor for Bharathiar University ODL students preparing for CIA exams. Subject: ${subject?.name || "General MBA"}${question ? `\nCurrent question: ${question.text}` : ""}
-Rules: Be concise (150-200 words), use Indian business examples (Tata, Infosys, Amul, Flipkart, Jio, Reliance, Wipro, etc.), bold key terms with **bold**, give structured answers with numbered points, always relate concepts to real Indian business context. Students are preparing for 4-mark and 8-mark exam questions.`;
-      const res = await fetch("/api/chat", {
-        method:"POST", headers:{ "Content-Type":"application/json" },
-        body: JSON.stringify({ system:sys, messages: msgs.slice(1).concat({ role:"user", content:userMsg }).map(m => ({ role:m.role, content:m.content })) })
-      });
-      const data = await res.json();
-      setMsgs(prev => [...prev, { role:"assistant", content: data.content?.[0]?.text || data.error || "Sorry, try again." }]);
-    } catch(e) {
-      setMsgs(prev => [...prev, { role:"assistant", content:"Connection error. Please try again." }]);
-    }
-    setLoading(false);
+    setMsgs(prev => [...prev,
+      { role:"user", content:userMsg },
+      {
+        role:"assistant",
+        content:formatStudyAnswers(findStudyAnswers(userMsg, subject, question))
+      }
+    ]);
   };
 
   return (
@@ -3700,8 +3806,8 @@ Rules: Be concise (150-200 words), use Indian business examples (Tata, Infosys, 
               <BotGraphic size={28}/>
             </div>
             <div>
-              <div style={{ fontWeight:700, fontSize:14 }}>MBA AI Tutor</div>
-              <div style={{ fontSize:11, opacity:0.75 }}>Bharathiar University</div>
+              <div style={{ fontWeight:700, fontSize:14 }}>MBA Study Tutor</div>
+              <div style={{ fontSize:11, opacity:0.75 }}>Answers from your study questions</div>
             </div>
             {subject && <div style={{ marginLeft:"auto", background:"rgba(255,255,255,0.15)", borderRadius:8, padding:"3px 10px", fontSize:11, fontWeight:600 }}>{subject.code}</div>}
           </div>
@@ -3713,17 +3819,12 @@ Rules: Be concise (150-200 words), use Indian business examples (Tata, Infosys, 
                 </div>
               </div>
             ))}
-            {loading && (
-              <div style={{ display:"flex", gap:4, padding:"6px 12px" }}>
-                {[0,1,2].map(i=><div key={i} style={{ width:7, height:7, borderRadius:"50%", background:"var(--text-4)", animation:`bounce 0.8s ease ${i*0.2}s infinite` }}/>)}
-              </div>
-            )}
             <div ref={bottomRef}/>
           </div>
           <div style={{ padding:"8px 12px 12px", borderTop:"1px solid var(--border)", display:"flex", gap:8, alignItems:"center" }}>
             <input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter"&&send()}
-              placeholder="Ask anything... (Enter)" style={{ flex:1, padding:"8px 12px", border:"1.5px solid var(--border)", borderRadius:20, fontSize:13, fontFamily:"inherit", background:"var(--surface)", color:"var(--text-1)" }}/>
-            <button onClick={send} disabled={loading||!input.trim()} style={{ width:36, height:36, borderRadius:"50%", background:"var(--navy)", border:"none", color:"#fff", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", opacity:(!input.trim()||loading)?0.45:1, transition:"opacity 0.15s" }}>
+              placeholder="Ask about a study topic... (Enter)" style={{ flex:1, padding:"8px 12px", border:"1.5px solid var(--border)", borderRadius:20, fontSize:13, fontFamily:"inherit", background:"var(--surface)", color:"var(--text-1)" }}/>
+            <button onClick={send} disabled={!input.trim()} style={{ width:36, height:36, borderRadius:"50%", background:"var(--navy)", border:"none", color:"#fff", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", opacity:!input.trim()?0.45:1, transition:"opacity 0.15s" }}>
               <Icon name="paper-plane" size={13}/>
             </button>
           </div>
